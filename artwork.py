@@ -94,7 +94,7 @@ def eye(c, right, dx, dy, blink):
     c.restore()
 
 
-def head(c, dx, dy, blink, happy):
+def head(c, dx, dy, blink, happy, *, rim=1.0):
     outline = [
         (270, 721),
         (287, 737, 317, 751, 342, 756),
@@ -104,7 +104,7 @@ def head(c, dx, dy, blink, happy):
         (409, 1193, 222, 941, 270, 721),
     ]
     path(c, *outline)
-    paint(c, INK, 32, "fffaf2")
+    paint(c, INK, 32 * rim, "fffaf2")
     path(
         c,
         (350, 797),

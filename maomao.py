@@ -10,6 +10,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 from artwork import W, H, draw
 from input_x11 import Keyboard
+from flight import Flight, Idle, REST, desk, lift_arms
+from meal import Meal
 
 
 def locate(code):
@@ -75,8 +77,10 @@ class Pet(Gtk.ApplicationWindow):
         self.pointer = self.get_display().get_default_seat().get_pointer()
         self.hands = Hands()
         self.keyboard = None
-        self.last = time.monotonic()
-        self.blink_at = self.last + 4
+        self.idle = Idle(time.monotonic())
+        self.next_key_check = 0
+        self.layer = None
+        self.blink_at = self.idle.last + 4
         self.smile_until = 0
         self.gaze = (0, 0)
         self.follow = True
@@ -84,9 +88,78 @@ class Pet(Gtk.ApplicationWindow):
         self.set_size(310)
         self.corner()
         self.set_typing(True)
-        self.connect("destroy", lambda *_: self.set_typing(False))
+        self.connect("destroy", self.cleanup)
         self.show_all()
-        GLib.timeout_add(25, self.tick)
+        self.timer = GLib.timeout_add(25, self.tick)
+
+    def cleanup(self, *_):
+        GLib.source_remove(self.timer)
+        self.set_typing(False)
+        if self.layer:
+            self.layer.destroy()
+
+    def wake(self):
+        self.idle.reset(time.monotonic())
+        if self.layer:
+            self.layer.destroy()
+            self.layer = None
+            self.prev = None
+            self.shape(self, self.get_allocation())
+            self.queue_draw()
+
+    def fly(self):
+        self.start_action(Flight)
+
+    def eat(self):
+        self.start_action(Meal)
+
+    def start_action(self, action_type):
+        # Idle.due guards automatic launches. Manual launches always take priority.
+        if self.layer:
+            return
+        x, y = self.get_position()
+        area = (
+            self.get_display().get_monitor_at_window(self.get_window()).get_workarea()
+        )
+        scale = self.width / W
+        left = max(0, x - area.x)
+        right = max(0, area.x + area.width - x - self.width)
+        above = max(0, y - area.y)
+        below = max(0, area.y + area.height - y - self.get_allocated_height())
+        self.action = action_type(*(a / scale for a in (left, right, above, below)))
+        # A separate click-through surface leaves the keyboard draggable.
+        overlay = self.layer = Gtk.Window(type=Gtk.WindowType.POPUP)
+        overlay.set_visual(self.get_screen().get_rgba_visual())
+        overlay.set_app_paintable(True)
+        overlay.set_accept_focus(False)
+        overlay.set_keep_above(True)
+        overlay.set_transient_for(self)
+        dx = round(scale * self.action.dx)
+        dy = round(scale * self.action.dy)
+        self.offset = (-min(dx, 0), -min(dy, 0))
+        overlay.move(x - self.offset[0], y - self.offset[1])
+        overlay.set_size_request(
+            self.width + abs(dx), self.get_allocated_height() + abs(dy)
+        )
+        overlay.connect("draw", self.render_action)
+        self.started = time.monotonic()
+        overlay.realize()
+        overlay.get_window().input_shape_combine_region(cairo.Region(), 0, 0)
+        overlay.show()
+        self.shape(self, self.get_allocation())
+        self.queue_draw()
+
+    def render_action(self, _, c):
+        c.set_operator(cairo.OPERATOR_CLEAR)
+        c.paint()
+        c.set_operator(cairo.OPERATOR_OVER)
+        c.translate(*self.offset)
+        c.scale(self.width / W, self.width / W)
+        elapsed = min(time.monotonic() - self.started, self.action.duration)
+        self.action.draw(c, elapsed)
+        if isinstance(self.action, Flight):
+            lift_arms(c, self.hands.sample(time.monotonic()), elapsed)
+        return True
 
     def set_typing(self, on):
         if self.keyboard:
@@ -95,10 +168,15 @@ class Pet(Gtk.ApplicationWindow):
         self.keyboard = Keyboard(self.key) if on else None
 
     def key(self, code, down):
-        self.last = time.monotonic()
-        self.hands.key(code, down, self.last)
+        if self.layer and not down:
+            # Releasing the key used to activate the menu must not cancel the action.
+            self.hands.key(code, False, time.monotonic())
+            return
+        self.wake()
+        self.hands.key(code, down, self.idle.last)
 
     def set_size(self, w):
+        self.wake()
         if self.get_window():
             area = (
                 self.get_display()
@@ -116,6 +194,7 @@ class Pet(Gtk.ApplicationWindow):
         self.resize(self.width, round(self.width * H / W))
 
     def corner(self):
+        self.wake()
         display = self.get_display()
         area = (display.get_primary_monitor() or display.get_monitor(0)).get_workarea()
         self.move(
@@ -129,7 +208,10 @@ class Pet(Gtk.ApplicationWindow):
         surface = cairo.ImageSurface(cairo.FORMAT_A8, rect.width, rect.height)
         ctx = cairo.Context(surface)
         ctx.scale(rect.width / W, rect.height / H)
-        draw(ctx, 0, Hands().sample(0))
+        if self.layer and isinstance(self.action, Flight):
+            desk(ctx, Hands().sample(0))
+        else:
+            draw(ctx, 0, Hands().sample(0))
         self.get_window().input_shape_combine_region(
             Gdk.cairo_region_create_from_surface(surface), 0, 0
         )
@@ -141,9 +223,9 @@ class Pet(Gtk.ApplicationWindow):
         return True
 
     def press(self, _, e):
-        self.last = time.monotonic()
+        self.wake()
         if e.button == 1:
-            self.smile_until = self.last + 0.85
+            self.smile_until = self.idle.last + 0.85
             self.begin_move_drag(1, int(e.x_root), int(e.y_root), e.time)
         elif e.button == 3:
             menu = self.menu = Gtk.Menu()
@@ -158,6 +240,14 @@ class Pet(Gtk.ApplicationWindow):
                     entry.connect("toggled", lambda w: fn(w.get_active()))
                 menu.append(entry)
 
+            item("飞一圈", self.fly)
+            item("吃饭", self.eat)
+            item(
+                "待机随机动作",
+                lambda on: setattr(self.idle, "enabled", on),
+                self.idle.enabled,
+            )
+            menu.append(Gtk.SeparatorMenuItem())
             item("跟随打字", self.set_typing, self.keyboard is not None)
             item("视线跟随", lambda on: setattr(self, "follow", on), self.follow)
             menu.append(Gtk.SeparatorMenuItem())
@@ -172,6 +262,19 @@ class Pet(Gtk.ApplicationWindow):
 
     def tick(self):
         t = time.monotonic()
+        if self.keyboard and self.hands.held and t >= self.next_key_check:
+            self.next_key_check = t + 1
+            if t - self.idle.last >= 0.5:
+                self.keyboard.reconcile(self.hands.held)
+        if self.layer:
+            if t - self.started < self.action.duration:
+                self.layer.queue_draw()
+                return True
+            self.wake()
+        choice = self.idle.due(t, self.hands.held)
+        if choice:
+            self.start_action({"flight": Flight, "meal": Meal}[choice])
+            return True
         x, y = self.get_position()
         _, px, py = self.pointer.get_position()
         if self.follow:
@@ -185,7 +288,7 @@ class Pet(Gtk.ApplicationWindow):
         if t > self.blink_at + 0.18:
             self.blink_at = t + random.uniform(3, 7)
         blink = max(0, 1 - abs(t - self.blink_at - 0.09) / 0.09)
-        sleep = t - self.last > 60 and not self.hands.held
+        sleep = t - self.idle.last > REST and not self.hands.held
         signature = (
             int(t * 12),
             self.hands.sample(t),
@@ -204,6 +307,10 @@ class Pet(Gtk.ApplicationWindow):
         c.paint()
         c.set_operator(cairo.OPERATOR_OVER)
         c.scale(self.get_allocated_width() / W, self.get_allocated_height() / H)
+        if self.layer:
+            if isinstance(self.action, Flight):
+                desk(c, self.hands.sample(time.monotonic()))
+            return True
         if self.prev is None:
             self.tick()
         _, hits, gaze, blink, sleep, happy = self.prev

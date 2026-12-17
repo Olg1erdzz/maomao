@@ -74,6 +74,16 @@ class Keyboard:
                     x.XFreeEventData(d, buf)
         return True
 
+    def reconcile(self, held):
+        """Recover missed releases after focus changes or keyboard grabs."""
+        state = (ct.c_ubyte * 32)()
+        if self.x.XQueryKeymap(self.d, state):
+            for code in tuple(held):
+                if 0 <= code < 256 and not state[code // 8] & (1 << (code % 8)):
+                    self.callback(code, False)
+        # The synchronous query can buffer X events before GLib sees them.
+        self.read()
+
     def close(self):
         GLib.source_remove(self.watch)
         self.x.XCloseDisplay(self.d)
